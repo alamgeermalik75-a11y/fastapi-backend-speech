@@ -88,6 +88,27 @@ def session_timeout_for(file_bytes: bytes) -> float:
     return max(SESSION_TIMEOUT_MIN_S, min(SESSION_TIMEOUT_MAX_S, 30 + duration * 0.75))
 
 
+class QuotaExceededError(RuntimeError):
+    """Speechmatics refused a new session because too many are open."""
+
+
+# The Speechmatics plan only allows a few real-time sessions at once, and a
+# just-closed session takes a moment to be released. Back-to-back recordings
+# (a quick retry, or two people using the app together) then fail with
+# "Concurrent Quota Exceeded". Wait briefly and try again instead.
+QUOTA_RETRY_DELAYS_S = (2, 3, 5)
+
+
+async def transcribe_with_retry(file_bytes: bytes, language: str | None) -> str:
+    for delay in QUOTA_RETRY_DELAYS_S:
+        try:
+            return await transcribe_realtime(file_bytes, language)
+        except QuotaExceededError as exc:
+            logger.warning(f"[transcribe] {exc} - retrying in {delay}s")
+            await asyncio.sleep(delay)
+    return await transcribe_realtime(file_bytes, language)
+
+
 async def transcribe_realtime(file_bytes: bytes, language: str | None) -> str:
     api_key = os.environ.get("SPEECHMATICS_API_KEY")
     final_chunks: list[str] = []
@@ -153,7 +174,12 @@ async def transcribe_realtime(file_bytes: bytes, language: str | None) -> str:
                 elif msg == "EndOfTranscript":
                     return " ".join(final_chunks).strip()
                 elif msg == "Error":
-                    raise RuntimeError(
+                    error_cls = (
+                        QuotaExceededError
+                        if data.get("type") == "quota_exceeded"
+                        else RuntimeError
+                    )
+                    raise error_cls(
                         f"Speechmatics real-time error ({data.get('type')}): {data.get('reason')}"
                     )
                 # Info / Warning messages are safe to ignore.
@@ -183,7 +209,7 @@ async def transcribe(audio: UploadFile | None = None, language: str = Form(defau
     logger.info(f"[transcribe] streaming to Speechmatics real-time ({RT_URL})")
 
     try:
-        text = await transcribe_realtime(file_bytes, language)
+        text = await transcribe_with_retry(file_bytes, language)
         return {"text": text}
     except Exception as exc:
         logger.error(f"Transcription error: {exc}")
