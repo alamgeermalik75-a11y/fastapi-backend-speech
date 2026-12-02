@@ -99,23 +99,68 @@ class QuotaExceededError(RuntimeError):
 QUOTA_RETRY_DELAYS_S = (2, 3, 5)
 
 
-async def transcribe_with_retry(file_bytes: bytes, language: str | None) -> str:
+async def transcribe_with_retry(
+    file_bytes: bytes, language: str | None, vocab: list[str] | None = None
+) -> dict:
     for delay in QUOTA_RETRY_DELAYS_S:
         try:
-            return await transcribe_realtime(file_bytes, language)
+            return await transcribe_realtime(file_bytes, language, vocab)
         except QuotaExceededError as exc:
             logger.warning(f"[transcribe] {exc} - retrying in {delay}s")
             await asyncio.sleep(delay)
-    return await transcribe_realtime(file_bytes, language)
+    return await transcribe_realtime(file_bytes, language, vocab)
 
 
-async def transcribe_realtime(file_bytes: bytes, language: str | None) -> str:
+# Speechmatics tends to "correct" a mispronounced word into the real word it
+# is closest to (a child saying "تتاب" comes back as "کتاب"). The app can send
+# the expected word plus its typical mispronunciations as additional vocab, so
+# the recogniser is allowed to write what the child actually said.
+MAX_VOCAB_WORDS = 60
+MAX_VOCAB_WORD_LEN = 40
+
+
+def parse_vocab(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    try:
+        items = json.loads(raw)
+    except ValueError:
+        return []
+    if not isinstance(items, list):
+        return []
+    vocab: list[str] = []
+    for item in items:
+        if isinstance(item, str):
+            word = item.strip()
+            if word and len(word) <= MAX_VOCAB_WORD_LEN and word not in vocab:
+                vocab.append(word)
+        if len(vocab) >= MAX_VOCAB_WORDS:
+            break
+    return vocab
+
+
+async def transcribe_realtime(
+    file_bytes: bytes, language: str | None, vocab: list[str] | None = None
+) -> dict:
     api_key = os.environ.get("SPEECHMATICS_API_KEY")
     final_chunks: list[str] = []
+    # Every recognised word with Speechmatics' confidence (0-1), so the app
+    # can treat an unsure match on the practised word as "say it again".
+    words: list[dict] = []
     sent_chunks = 0
     offset = 0
 
-    async def run() -> str:
+    transcription_config = {
+        "language": language or "ur",
+        "operating_point": OPERATING_POINT,
+        "enable_partials": False,
+        "max_delay": MAX_DELAY,
+        "max_delay_mode": "flexible",
+    }
+    if vocab:
+        transcription_config["additional_vocab"] = [{"content": w} for w in vocab]
+
+    async def run() -> dict:
         nonlocal offset, sent_chunks
 
         async with websockets.connect(
@@ -139,13 +184,7 @@ async def transcribe_realtime(file_bytes: bytes, language: str | None) -> str:
             await ws.send(json.dumps({
                 "message": "StartRecognition",
                 "audio_format": {"type": "file"},
-                "transcription_config": {
-                    "language": language or "ur",
-                    "operating_point": OPERATING_POINT,
-                    "enable_partials": False,
-                    "max_delay": MAX_DELAY,
-                    "max_delay_mode": "flexible",
-                },
+                "transcription_config": transcription_config,
             }))
 
             async for raw in ws:
@@ -171,8 +210,17 @@ async def transcribe_realtime(file_bytes: bytes, language: str | None) -> str:
                     transcript = metadata.get("transcript")
                     if transcript:
                         final_chunks.append(transcript)
+                    for result in data.get("results") or []:
+                        if result.get("type") != "word":
+                            continue
+                        alts = result.get("alternatives") or []
+                        if alts:
+                            words.append({
+                                "content": alts[0].get("content", ""),
+                                "confidence": alts[0].get("confidence"),
+                            })
                 elif msg == "EndOfTranscript":
-                    return " ".join(final_chunks).strip()
+                    return {"text": " ".join(final_chunks).strip(), "words": words}
                 elif msg == "Error":
                     error_cls = (
                         QuotaExceededError
@@ -196,7 +244,11 @@ async def transcribe_realtime(file_bytes: bytes, language: str | None) -> str:
 
 
 @router.post("/api/transcribe")
-async def transcribe(audio: UploadFile | None = None, language: str = Form(default=None)):
+async def transcribe(
+    audio: UploadFile | None = None,
+    language: str = Form(default=None),
+    vocab: str = Form(default=None),
+):
     if audio is None:
         raise HTTPException(status_code=400, detail="No audio file received")
 
@@ -209,8 +261,12 @@ async def transcribe(audio: UploadFile | None = None, language: str = Form(defau
     logger.info(f"[transcribe] streaming to Speechmatics real-time ({RT_URL})")
 
     try:
-        text = await transcribe_with_retry(file_bytes, language)
-        return {"text": text}
+        vocab_words = parse_vocab(vocab)
+        if vocab_words:
+            logger.info(f"[transcribe] additional vocab: {len(vocab_words)} words")
+        result = await transcribe_with_retry(file_bytes, language, vocab_words)
+        # "text" is unchanged for older app versions; "words" is new.
+        return {"text": result["text"], "words": result["words"]}
     except Exception as exc:
         logger.error(f"Transcription error: {exc}")
         return JSONResponse(status_code=500, content={"error": str(exc)})
